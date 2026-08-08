@@ -6,22 +6,22 @@
 //   1. POST /problems/{slug}/submit/                -> { submission_id }
 //      request body contains { lang, question_id, typed_code }
 //   2. GET  /submissions/detail/{id}/v2/check/       -> polled every ~1s
-//      (note the /v2/ segment -- earlier versions of this script assumed
-//      /submissions/detail/{id}/check/ with no /v2/, which silently never
-//      matched and was the root cause of pushes never firing)
 //      response contains { state: "PENDING" | "STARTED" | "SUCCESS", status_msg, ... }
-//      state "SUCCESS" + status_msg "Accepted" means it passed.
 //
-// This endpoint isn't officially documented by LeetCode and has changed
-// before (this /v2/ addition is proof) -- if this stops firing again, open
-// devtools > Network while submitting and diff the request/response shape
-// against what's below.
+// RESILIENCE NOTE (added August 2026): confirmed via live testing that
+// window.fetch can revert to native between problems -- e.g. after
+// navigating from one problem to another without a full page reload, or
+// possibly due to another installed extension (LeetHub) re-patching fetch
+// after this script runs. Root cause wasn't 100% pinned down, so instead
+// of relying on injecting once, this script now actively re-asserts its
+// patch: on SPA-style URL changes, periodically, and on tab focus. This
+// makes it resilient regardless of which of those causes is the real one.
 
 (function () {
-  const originalFetch = window.fetch;
   let pendingSubmission = null; // { language, code }
+  let originalFetch = window.fetch;
 
-  window.fetch = async function (...args) {
+  function ourFetch(...args) {
     const [resource, options] = args;
     const url =
       typeof resource === "string"
@@ -43,19 +43,14 @@
       }
     }
 
-    const response = await originalFetch.apply(this, args);
+    const responsePromise = originalFetch.apply(this, args);
 
     // Step 2: catch the verdict poll and check for acceptance.
-    // Matches both with and without /v2/ for resilience against LeetCode
-    // rolling this back or forward again.
     if (/\/submissions\/detail\/\d+\/(v2\/)?check\/?$/.test(url) && pendingSubmission) {
-      response
-        .clone()
-        .json()
+      responsePromise
+        .then((response) => response.clone().json())
         .then((data) => {
-          const accepted =
-            data.status_msg === "Accepted" || data.state === "SUCCESS";
-
+          const accepted = data.status_msg === "Accepted" || data.state === "SUCCESS";
           if (!accepted) return;
 
           const title =
@@ -74,11 +69,51 @@
             },
             "*"
           );
-          pendingSubmission = null; // don't fire twice for the same submission
+          pendingSubmission = null;
         })
         .catch(() => {}); // ignore parse errors on unrelated responses
     }
 
-    return response;
+    return responsePromise;
+  }
+
+  // Installs our patch, capturing whatever the current window.fetch is as
+  // "original" first -- important so we don't lose a legitimate patch from
+  // another extension that loaded before us, and so re-installing after
+  // OUR OWN patch was overwritten doesn't accidentally wrap itself twice.
+  function ensurePatched() {
+    if (window.fetch === ourFetch) return; // already patched, nothing to do
+    originalFetch = window.fetch;
+    window.fetch = ourFetch;
+  }
+
+  ensurePatched();
+
+  // --- Re-assert the patch on SPA navigation ---
+  // LeetCode moving between problems without a full page reload can leave
+  // this script's patch in place OR reset it depending on what triggered
+  // the change; re-checking on every route change costs nothing and
+  // guarantees correctness either way.
+  let lastUrl = location.href;
+  function checkUrlChange() {
+    if (location.href !== lastUrl) {
+      lastUrl = location.href;
+      pendingSubmission = null; // stale state from the previous problem
+      ensurePatched();
+    }
+  }
+  const observer = new MutationObserver(checkUrlChange);
+  observer.observe(document, { subtree: true, childList: true });
+
+  const originalPushState = history.pushState;
+  history.pushState = function (...args) {
+    const result = originalPushState.apply(this, args);
+    checkUrlChange();
+    return result;
   };
+  window.addEventListener("popstate", checkUrlChange);
+
+  // --- Belt-and-suspenders: re-check periodically and on focus too ---
+  setInterval(ensurePatched, 3000);
+  window.addEventListener("focus", ensurePatched);
 })();
